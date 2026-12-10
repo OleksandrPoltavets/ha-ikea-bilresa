@@ -1390,6 +1390,61 @@ def test_a_queued_command_is_dropped_when_the_target_goes_away(monkeypatch) -> N
     assert binding._pending_command is None
 
 
+def _binding_with_queued_scroll(monkeypatch, **overrides):
+    """Return a binding whose second scroll step is waiting to be sent."""
+    binding, _interval_unsub, _watchdog_unsub = _binding(
+        monkeypatch, **{CONF_TRANSITION: 0.0, CONF_STEP: 3, **overrides}
+    )
+    now = [0.0]
+    monkeypatch.setattr(
+        "custom_components.ikea_bilresa.binding.time.monotonic", lambda: now[0]
+    )
+    cancel = Mock()
+    monkeypatch.setattr(
+        "custom_components.ikea_bilresa.binding.async_call_later",
+        lambda *_a: cancel,
+    )
+    binding.hass.states.get.return_value = SimpleNamespace(
+        state="on", attributes={"brightness": 255}
+    )
+    binding._rotate_brightness(1, up=False)
+    now[0] = 0.05
+    binding._rotate_brightness(1, up=False)
+    assert binding._pending_command is not None
+    return binding, cancel
+
+
+def test_a_press_on_the_scroll_target_drops_the_queued_scroll(monkeypatch) -> None:
+    """A press must not be undone by a scroll value queued before it.
+
+    Captured on hardware: a scroll batch and the press that ended it arrived
+    together; the press switched the lamp off and the queued scroll step,
+    sent 0.17 s later, switched it straight back on.
+    """
+    binding, cancel = _binding_with_queued_scroll(monkeypatch)
+
+    binding._handle_action(_action(ACTION_PRESS, presses=1))
+
+    cancel.assert_called_once()
+    assert binding._pending_command is None
+    assert binding.hass.services.async_call.call_args.args[:2] == (
+        "homeassistant",
+        "toggle",
+    )
+
+
+def test_a_press_on_another_entity_keeps_the_queued_scroll(monkeypatch) -> None:
+    """Only an action on the scroll target makes its queued value stale."""
+    binding, cancel = _binding_with_queued_scroll(
+        monkeypatch, **{CONF_CLICK_TARGET: "light.other"}
+    )
+
+    binding._handle_action(_action(ACTION_PRESS, presses=1))
+
+    cancel.assert_not_called()
+    assert binding._pending_command is not None
+
+
 # -- step curve ------------------------------------------------------------
 
 

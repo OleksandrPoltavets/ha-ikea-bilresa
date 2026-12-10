@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
 
 ## [Unreleased]
 
+### Fixed
+- **A press is no longer undone by the scroll that came just before it.** A
+  scroll value still waiting for its send interval was sent after a press on
+  the same light, so a press that switched the light off was followed by a
+  brightness or colour command that switched it straight back on. Any action
+  on the scroll target now drops the queued value.
+
 ## [0.6.1] - 2026-10-24
 
 A fix release on top of 0.6.0. The redesigned panel that was published as

@@ -1454,8 +1454,9 @@ class LightBinding:
         sending only the newest reaches the same place. So the first command of
         a burst goes immediately — the eager response is the point of this
         integration — and further ones inside the interval replace a pending
-        send rather than adding to it. A pending send always fires, so the last
-        target of a gesture can never be the one that gets dropped.
+        send rather than adding to it. A pending send fires unless an action on
+        the target itself comes first (see ``_call_entity``), so the last target
+        of a gesture is only dropped when a press has made it stale.
         """
         if self._available_state(self._target) is None:
             self._report_activity("skipped", result=result, reason="target_unavailable")
@@ -1547,6 +1548,11 @@ class LightBinding:
             return False
         if entity_id == self._click_target:
             self._log_latency_stage("service_dispatch")
+        if entity_id == self._target:
+            # A scroll value still queued was calculated before this action.
+            # Sent afterwards it would undo it: a toggle to off followed by a
+            # brightness or colour command turns the light straight back on.
+            self._cancel_pending_command()
         action = self._active_action
         self._report_activity("pending", result=result, action=action)
         service_call = self.hass.services.async_call(
