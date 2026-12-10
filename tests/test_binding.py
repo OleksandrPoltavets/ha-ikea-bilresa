@@ -42,7 +42,9 @@ from custom_components.ikea_bilresa.const import (
     DIRECTION_UP,
     HOLD_NONE,
     HOLD_RAMP,
+    MODE_COLOR,
     MODE_COLOR_TEMP,
+    MODE_COVER,
     MODE_VOLUME,
     RAMP_DIRECTION_DOWN,
     RAMP_DIRECTION_UP,
@@ -1443,6 +1445,208 @@ def test_a_press_on_another_entity_keeps_the_queued_scroll(monkeypatch) -> None:
 
     cancel.assert_not_called()
     assert binding._pending_command is not None
+
+
+# -- late retried values ----------------------------------------------------
+
+
+def _binding_after_two_sends(monkeypatch, **overrides):
+    """Scroll twice, far enough apart that both values are sent at once.
+
+    Sends brightness 247 at t=0 and 240 at t=0.5. Returns the binding and the
+    clock list.
+    """
+    binding, _interval_unsub, _watchdog_unsub = _binding(
+        monkeypatch, **{CONF_TRANSITION: 0.0, CONF_STEP: 3, **overrides}
+    )
+    now = [0.0]
+    monkeypatch.setattr(
+        "custom_components.ikea_bilresa.binding.time.monotonic", lambda: now[0]
+    )
+    binding.hass.states.get.return_value = SimpleNamespace(
+        state="on", attributes={"brightness": 255}
+    )
+    binding._rotate_brightness(1, up=False)
+    now[0] = 0.5
+    binding._rotate_brightness(1, up=False)
+    assert binding.hass.services.async_call.call_count == 2
+    return binding, now
+
+
+def _report(binding, state: str, **attributes) -> None:
+    new_state = SimpleNamespace(state=state, attributes=attributes)
+    binding.hass.states.get.return_value = new_state
+    binding._handle_target_state_change(SimpleNamespace(data={"new_state": new_state}))
+
+
+def test_a_late_older_value_is_corrected_when_it_lands(monkeypatch) -> None:
+    """A retried older command landing last must not leave the light there.
+
+    Captured on hardware: a colour command was retried over Thread and landed
+    4.8 s late, after the newer ones, so the lamp jumped back from hue 193 to
+    hue 85 with nothing touching the wheel.
+    """
+    binding, now = _binding_after_two_sends(monkeypatch)
+
+    now[0] = 5.3
+    _report(binding, "on", brightness=247)
+
+    assert binding.hass.services.async_call.call_count == 3
+    assert binding.hass.services.async_call.call_args.args[2]["brightness"] == 240
+
+
+def test_a_report_of_the_final_value_sends_nothing(monkeypatch) -> None:
+    binding, now = _binding_after_two_sends(monkeypatch)
+
+    now[0] = 1.0
+    _report(binding, "on", brightness=240)
+
+    assert binding.hass.services.async_call.call_count == 2
+
+
+def test_a_value_never_sent_is_left_alone(monkeypatch) -> None:
+    """A value this binding never sent is somebody else's change."""
+    binding, now = _binding_after_two_sends(monkeypatch)
+
+    now[0] = 3.0
+    _report(binding, "on", brightness=100)
+
+    assert binding.hass.services.async_call.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("user_id", "parent_id"), [("user-1", None), (None, "automation-run")]
+)
+def test_a_change_from_a_person_or_automation_is_left_alone(
+    monkeypatch, user_id, parent_id
+) -> None:
+    """A slider or automation setting a value we passed through must win."""
+    binding, now = _binding_after_two_sends(monkeypatch)
+
+    now[0] = 3.0
+    new_state = SimpleNamespace(
+        state="on",
+        attributes={"brightness": 247},
+        context=SimpleNamespace(user_id=user_id, parent_id=parent_id),
+    )
+    binding.hass.states.get.return_value = new_state
+    binding._handle_target_state_change(SimpleNamespace(data={"new_state": new_state}))
+
+    assert binding.hass.services.async_call.call_count == 2
+
+
+def test_a_light_switched_off_is_left_off(monkeypatch) -> None:
+    """Off is never corrected: a switch or automation may have done it."""
+    binding, now = _binding_after_two_sends(monkeypatch)
+
+    now[0] = 3.0
+    _report(binding, "off")
+
+    assert binding.hass.services.async_call.call_count == 2
+
+
+def test_a_late_value_is_corrected_only_once(monkeypatch) -> None:
+    binding, now = _binding_after_two_sends(monkeypatch)
+
+    now[0] = 5.3
+    _report(binding, "on", brightness=247)
+    now[0] = 6.0
+    _report(binding, "on", brightness=247)
+
+    assert binding.hass.services.async_call.call_count == 3
+
+
+def test_no_correction_while_the_transition_is_still_running(monkeypatch) -> None:
+    """During a fade the light honestly reports values it passes through."""
+    binding, now = _binding_after_two_sends(monkeypatch)
+
+    now[0] = 0.6  # 0.1 s after the last send, inside the echo margin
+    _report(binding, "on", brightness=247)
+
+    assert binding.hass.services.async_call.call_count == 2
+
+
+def test_no_correction_long_after_the_scroll(monkeypatch) -> None:
+    binding, now = _binding_after_two_sends(monkeypatch)
+
+    now[0] = 30.0
+    _report(binding, "on", brightness=247)
+
+    assert binding.hass.services.async_call.call_count == 2
+
+
+def test_a_press_on_the_target_ends_the_correction(monkeypatch) -> None:
+    binding, now = _binding_after_two_sends(monkeypatch)
+    binding._handle_action(_action(ACTION_PRESS, presses=1))
+
+    now[0] = 5.3
+    _report(binding, "on", brightness=247)
+
+    # Two scroll sends and the toggle; nothing after the press.
+    assert binding.hass.services.async_call.call_count == 3
+    assert binding.hass.services.async_call.call_args.args[:2] == (
+        "homeassistant",
+        "toggle",
+    )
+
+
+def test_a_late_hue_is_corrected_across_the_wrap(monkeypatch) -> None:
+    """A scroll that crosses hue 0 is corrected like any other."""
+    binding, _interval_unsub, _watchdog_unsub = _binding(
+        monkeypatch, **{CONF_MODE: MODE_COLOR, CONF_TRANSITION: 0.0}
+    )
+    now = [0.0]
+    monkeypatch.setattr(
+        "custom_components.ikea_bilresa.binding.time.monotonic", lambda: now[0]
+    )
+    binding.hass.states.get.return_value = SimpleNamespace(
+        state="on", attributes={"hs_color": [345.0, 100.0]}
+    )
+    binding._rotate_color(1, up=True)
+    now[0] = 0.5
+    binding._rotate_color(1, up=True)
+    first, final = (
+        call.args[2]["hs_color"]
+        for call in binding.hass.services.async_call.call_args_list
+    )
+    assert first[0] > 300 and final[0] < 60  # the scroll crossed 0
+
+    now[0] = 5.3
+    _report(binding, "on", hs_color=[first[0], 100.0])
+
+    assert binding.hass.services.async_call.call_count == 3
+    assert binding.hass.services.async_call.call_args.args[2]["hs_color"] == final
+
+
+def test_a_cover_is_never_corrected(monkeypatch) -> None:
+    """A travelling cover reports positions it passes; a resend could restart it."""
+    binding, _interval_unsub, _watchdog_unsub = _binding(
+        monkeypatch,
+        **{
+            CONF_MODE: MODE_COVER,
+            CONF_TARGET: "cover.test",
+            CONF_TRANSITION: 0.0,
+            CONF_STEP: 10,
+        },
+    )
+    now = [0.0]
+    monkeypatch.setattr(
+        "custom_components.ikea_bilresa.binding.time.monotonic", lambda: now[0]
+    )
+    binding.hass.states.get.return_value = SimpleNamespace(
+        state="open", attributes={"current_position": 50}
+    )
+    binding._rotate_cover(1, up=True)
+    now[0] = 0.5
+    binding._rotate_cover(1, up=True)
+    sent = binding.hass.services.async_call.call_count
+    first = binding.hass.services.async_call.call_args_list[0].args[2]
+    position = next(v for k, v in first.items() if k != "entity_id")
+
+    now[0] = 3.0
+    _report(binding, "open", current_position=position)
+
+    assert binding.hass.services.async_call.call_count == sent
 
 
 # -- step curve ------------------------------------------------------------

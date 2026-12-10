@@ -13,6 +13,16 @@ and this project adheres to [Semantic Versioning 2.0.0](https://semver.org/spec/
   the same light, so a press that switched the light off was followed by a
   brightness or colour command that switched it straight back on. Any action
   on the scroll target now drops the queued value.
+- **A light no longer jumps back after a scroll when a command is retried.**
+  Matter retries a lost command without holding back the ones after it, so an
+  older value could land last: a colour command retried over Thread landed
+  4.8 s late and the light jumped back from hue 193 to hue 85. For 10 s after
+  the last send, a brightness, colour temperature or colour binding now
+  answers a report of one of its own earlier values by sending the final value
+  once more. A value it never sent, a value set by a person, scene, script or
+  automation, and a light switched off are left alone. A late value that lands
+  while the scroll still counts as active (up to about 2 s after the last
+  wheel event) is not corrected.
 
 ## [0.6.1] - 2026-10-24
 

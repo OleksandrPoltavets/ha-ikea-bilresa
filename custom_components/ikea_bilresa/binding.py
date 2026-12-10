@@ -86,6 +86,7 @@ from .const import (
     HOLD_NONE,
     HOLD_RAMP,
     HOLD_TOGGLE,
+    MODE_BRIGHTNESS,
     MODE_COLOR,
     MODE_COLOR_TEMP,
     MODE_COVER,
@@ -174,6 +175,18 @@ _SHORT_RELEASE = SWITCH_EVENT_NAMES[EVT_SHORT_RELEASE]
 # target every ~110 ms - is halved. Not derived from a device datasheet: it is
 # a conservative default, and the honest limit of any one device is unknown.
 _MIN_COMMAND_INTERVAL = 0.18
+
+# Matter retries a lost command without holding back the ones after it, so an
+# older value of ours can land last. Captured on a KAJPLATS E14 over Thread: a
+# retried colour command landed 4.8 s late and the lamp jumped back. For this
+# long after the last send, a report of an earlier sent value is answered by
+# sending the final value once more. Light modes only: a cover or a thermostat
+# moves gradually and honestly reports values it passes on the way.
+_LATE_VALUE_WINDOW = 10.0
+_LATE_VALUE_MODES = frozenset({MODE_BRIGHTNESS, MODE_COLOR_TEMP, MODE_COLOR})
+# Values sent in the current gesture; a report matching one of them is a late
+# command of ours, anything else is somebody else's change.
+_SENT_HISTORY = 64
 
 # Hold-to-ramp: how often and by how much to step while the button is held.
 _RAMP_INTERVAL = timedelta(seconds=0.2)
@@ -283,6 +296,13 @@ class LightBinding:
             tuple[str, str, dict[str, Any], dict[str, Any]] | None
         ) = None
         self._pending_unsub: Callable[[], None] | None = None
+        # The newest scroll command sent, with its value, range and send time,
+        # and whether it was already sent a second time to correct a late one.
+        self._last_sent: (
+            tuple[str, str, dict[str, Any], dict[str, Any], float, float, float] | None
+        ) = None
+        self._last_sent_corrected = False
+        self._sent_values: deque[float] = deque(maxlen=_SENT_HISTORY)
         # Recently calculated targets with the range they were derived from,
         # so a later absolute state report can be recognized as our own echo.
         self._commanded: deque[tuple[float, float]] = deque(maxlen=_COMMAND_HISTORY)
@@ -522,6 +542,7 @@ class LightBinding:
             self._command_authoritative_until = 0.0
             self._stop_ramp(change_direction=False)
             return
+        self._correct_late_value(new_state)
         # Matter may batch one continuous scroll for several seconds while the
         # target reports older absolute values between decoded deltas. Keep the
         # newest calculated target authoritative for as long as that scroll is
@@ -1501,10 +1522,92 @@ class LightBinding:
 
     @callback
     def _cancel_pending_command(self) -> None:
+        """Drop the queued send and any later correction of the last one."""
         if self._pending_unsub is not None:
             self._pending_unsub()
             self._pending_unsub = None
         self._pending_command = None
+        self._last_sent = None
+        self._sent_values.clear()
+
+    @callback
+    def _remember_sent(
+        self,
+        domain: str,
+        service: str,
+        data: dict[str, Any],
+        result: dict[str, Any],
+    ) -> None:
+        """Record a sent scroll value so a late older one can be recognized."""
+        if self._mode not in _LATE_VALUE_MODES or not self._commanded:
+            return
+        now = time.monotonic()
+        if self._last_sent is not None and now - self._last_sent[6] > (
+            _LATE_VALUE_WINDOW
+        ):
+            # A new gesture: older values can no longer be in flight.
+            self._sent_values.clear()
+        value, span = self._commanded[-1]
+        self._sent_values.append(value)
+        self._last_sent = (domain, service, data, result, value, span, now)
+        self._last_sent_corrected = False
+
+    @callback
+    def _correct_late_value(self, state: State) -> None:
+        """Resend the final value once if an older one of ours landed last."""
+        last = self._last_sent
+        if last is None or self._last_sent_corrected:
+            return
+        domain, service, data, result, value, span, sent_at = last
+        now = time.monotonic()
+        if now - sent_at > _LATE_VALUE_WINDOW:
+            return
+        if self._pending_command is not None:
+            # A newer value is about to be sent anyway.
+            return
+        if now < self._command_authoritative_until:
+            # The final command's own transition is still running.
+            return
+        if self._scroll_authoritative(now):
+            # Mid-scroll the target routinely acknowledges older values, and
+            # the next scroll step will move it on anyway. This leaves a late
+            # value that lands within the scroll's grace period uncorrected.
+            return
+        if state.state != "on":
+            # Never switch a light back on: a switch or automation may have
+            # turned it off, and that wins.
+            return
+        context = getattr(state, "context", None)
+        if context is not None and (
+            context.user_id is not None or context.parent_id is not None
+        ):
+            # A dashboard, scene, script or automation set this value, even
+            # if it happens to equal one we sent on the way: it wins.
+            return
+        observed = self._observed_value(state)
+        if observed is None:
+            return
+        tolerance = span * _ECHO_MATCH_FRACTION
+
+        def near(a: float, b: float) -> bool:
+            distance = abs(a - b)
+            if self._mode == MODE_COLOR:
+                distance = min(distance, span - distance)
+            return distance <= tolerance
+
+        if near(observed, value):
+            return
+        if not any(near(observed, sent) for sent in list(self._sent_values)[:-1]):
+            return
+        self._last_sent_corrected = True
+        self._trace.record(
+            "late_value_corrected",
+            binding=self.trace_key,
+            reported=observed,
+            value=round(value, 2),
+        )
+        self._last_command_at = now
+        self._dispatch_call(domain, service, data, result, remember=False)
 
     @callback
     def _dispatch_call(
@@ -1513,6 +1616,8 @@ class LightBinding:
         service: str,
         data: dict[str, Any],
         result: dict[str, Any],
+        *,
+        remember: bool = True,
     ) -> None:
         transition = _as_float(data.get(ATTR_TRANSITION)) or 0.0
         self._command_authoritative_until = (
@@ -1533,6 +1638,8 @@ class LightBinding:
                 action=action,
             )
         )
+        if remember:
+            self._remember_sent(domain, service, data, result)
 
     @callback
     def _call_entity(
@@ -1552,6 +1659,7 @@ class LightBinding:
             # A scroll value still queued was calculated before this action.
             # Sent afterwards it would undo it: a toggle to off followed by a
             # brightness or colour command turns the light straight back on.
+            # Correcting a late value of that scroll would undo it the same way.
             self._cancel_pending_command()
         action = self._active_action
         self._report_activity("pending", result=result, action=action)
